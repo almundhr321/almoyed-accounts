@@ -3,12 +3,141 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>المؤيد المريسي</title>
+    <title>المؤيد المريسي - الحسابات</title>
+    <style>
+      :root {
+        --bg: #f4f6f9;
+        --card: #ffffff;
+        --text: #18222f;
+        --muted: #64748b;
+        --primary: #0f766e;
+        --danger: #b91c1c;
+        --border: #e2e8f0;
+      }
+      * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+      body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+      .wrap { max-width: 720px; margin: 0 auto; }
+      h1 { margin: 0 0 12px; font-size: 1.4rem; }
+      .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+      .box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+      .box small { color: var(--muted); display: block; font-size: 0.8rem; }
+      .box strong { font-size: 1.1rem; margin-top: 4px; display: block; }
+      form, .toolbar, .list { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+      input, select, button { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); font-size: 0.95rem; }
+      button { background: var(--primary); color: #fff; border: 0; font-weight: 600; cursor: pointer; }
+      button.secondary { background: #334155; }
+      button.del { background: transparent; color: var(--danger); border: 1px solid #fecaca; width: auto; padding: 6px 10px; }
+      .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+      .row:last-child { border-bottom: 0; }
+      .amt-in { color: var(--primary); font-weight: 700; }
+      .amt-out { color: var(--danger); font-weight: 700; }
+      @media (max-width: 600px) { .grid, .summary { grid-template-columns: 1fr; } }
+    </style>
   </head>
   <body>
-    <main style="font-family: sans-serif; padding: 24px; text-align: center;">
+    <div class="wrap">
       <h1>المؤيد المريسي</h1>
-      <p>تم تشغيل التطبيق بنجاح.</p>
-    </main>
+
+      <div class="summary">
+        <div class="box"><small>إجمالي المقبوضات</small><strong id="totalIn">0</strong></div>
+        <div class="box"><small>إجمالي المصروفات</small><strong id="totalOut">0</strong></div>
+        <div class="box"><small>الرصيد الحالي</small><strong id="balance">0</strong></div>
+      </div>
+
+      <form id="entryForm">
+        <div class="grid">
+          <input id="client" placeholder="اسم العميل أو البيان" required />
+          <input id="amount" type="number" step="0.01" min="0.01" placeholder="المبلغ" required />
+          <select id="type">
+            <option value="in">له / مقبوض</option>
+            <option value="out">عليه / منصرف</option>
+          </select>
+          <button type="submit">إضافة قيد</button>
+        </div>
+      </form>
+
+      <div class="toolbar">
+        <div class="grid">
+          <input id="search" placeholder="بحث باسم العميل..." />
+          <button type="button" class="secondary" id="exportBtn">تصدير CSV</button>
+        </div>
+      </div>
+
+      <div class="list" id="list"></div>
+    </div>
+
+    <script>
+      const KEY = 'almoyed_accounts_entries_v1';
+      let entries = JSON.parse(localStorage.getItem(KEY) || '[]');
+
+      const el = (id) => document.getElementById(id);
+      const fmt = (n) => Number(n || 0).toLocaleString('ar-YE', { maximumFractionDigits: 2 });
+
+      function saveAndRender() {
+        localStorage.setItem(KEY, JSON.stringify(entries));
+        const q = el('search').value.trim();
+        const filtered = q ? entries.filter((e) => e.client.includes(q)) : entries;
+
+        let totalIn = 0, totalOut = 0;
+        for (const e of entries) {
+          if (e.type === 'in') totalIn += e.amount;
+          else totalOut += e.amount;
+        }
+        el('totalIn').textContent = fmt(totalIn);
+        el('totalOut').textContent = fmt(totalOut);
+        el('balance').textContent = fmt(totalIn - totalOut);
+
+        if (!filtered.length) {
+          el('list').innerHTML = '<p style="color:#64748b;margin:0;text-align:center;">لا توجد قيود مسجلة.</p>';
+          return;
+        }
+
+        el('list').innerHTML = filtered.map((e) => `
+          <div class="row">
+            <div>
+              <div><strong>${e.client}</strong></div>
+              <small style="color:#64748b">${e.date}</small>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="${e.type === 'in' ? 'amt-in' : 'amt-out'}">${e.type === 'in' ? '+' : '-'}${fmt(e.amount)}</span>
+              <button class="del" onclick="removeEntry('${e.id}')">حذف</button>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      window.removeEntry = (id) => {
+        entries = entries.filter((e) => e.id !== id);
+        saveAndRender();
+      };
+
+      el('entryForm').addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        entries.unshift({
+          id: String(Date.now()),
+          client: el('client').value.trim(),
+          amount: parseFloat(el('amount').value),
+          type: el('type').value,
+          date: new Date().toLocaleDateString('ar-YE')
+        });
+        ev.target.reset();
+        saveAndRender();
+      });
+
+      el('search').addEventListener('input', saveAndRender);
+
+      el('exportBtn').addEventListener('click', () => {
+        const rows = [['العميل', 'النوع', 'المبلغ', 'التاريخ'], ...entries.map((e) => [e.client, e.type === 'in' ? 'مقبوض' : 'منصرف', e.amount, e.date])];
+        const csv = '\uFEFF' + rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'almoyed-accounts.csv';
+        a.click();
+      });
+
+      saveAndRender();
+    </script>
   </body>
 </html>
