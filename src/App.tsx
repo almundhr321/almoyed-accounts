@@ -30,7 +30,8 @@ interface SaleEntry {
   buyerName: string; // المجبري
   qty: number;
   price: number;
-  total: number;
+  total: number; // المبلغ الأساسي للبيع
+  commission?: number; // دلالة الشريحة (تُخصم من الرعوي وتُضاف لدخل الدلايل)
   createdAt: string;
 }
 
@@ -70,6 +71,37 @@ class AlmoyedDB extends Dexie {
 
 const db = new AlmoyedDB();
 
+// دالة حساب الدلالة حسب الشرائح المعتمدة (لكل 100,000 = 3,000 + شريحة الباقي)
+function calcTierCommission(amount: number): number {
+  if (!Number.isFinite(amount) || amount < 3000) return 0;
+
+  const fullHundreds = Math.floor(amount / 100000);
+  const rem = amount % 100000;
+
+  let remComm = 0;
+  if (rem >= 95000) remComm = 3000;
+  else if (rem >= 89000) remComm = 2700;
+  else if (rem >= 79000) remComm = 2500;
+  else if (rem >= 60000) remComm = 2000;
+  else if (rem >= 56000) remComm = 1700;
+  else if (rem >= 49000) remComm = 1500;
+  else if (rem >= 40000) remComm = 1200;
+  else if (rem >= 30000) remComm = 1000;
+  else if (rem >= 29000) remComm = 900;
+  else if (rem >= 28000) remComm = 800;
+  else if (rem >= 27000) remComm = 700;
+  else if (rem >= 20000) remComm = 600;
+  else if (rem >= 10000) remComm = 500;
+  else if (rem >= 3000) remComm = 200;
+
+  return fullHundreds * 3000 + remComm;
+}
+
+function getSaleCommission(s: SaleEntry): number {
+  if (typeof s.commission === 'number' && s.commission >= 0) return s.commission;
+  return calcTierCommission(s.total);
+}
+
 function formatNum(n: number) {
   return Math.round(n).toLocaleString('en-US');
 }
@@ -85,7 +117,7 @@ const SECTIONS: { key: SectionKey; label: string; icon: string }[] = [
   { key: 'customers', label: '4. العملاء', icon: '👥' },
   { key: 'debts', label: '5. الديون', icon: '📌' },
   { key: 'vouchers', label: '6. المستلم والمنصرف', icon: '💸' },
-  { key: 'commission', label: '7. دخل الدلايل (5%)', icon: '📊' },
+  { key: 'commission', label: '7. دخل الدلايل', icon: '📊' },
   { key: 'settings', label: '8. الإعدادات', icon: '⚙️' },
 ];
 
@@ -111,6 +143,23 @@ function escapeHtml(value: string) {
     .replace(/"/g, '&quot;');
 }
 
+const TIERS_TABLE: { range: string; comm: string }[] = [
+  { range: '3,000 إلى 9,999', comm: '200' },
+  { range: '10,000 إلى 19,999', comm: '500' },
+  { range: '20,000 إلى 26,999', comm: '600' },
+  { range: '27,000', comm: '700' },
+  { range: '28,000', comm: '800' },
+  { range: '29,000', comm: '900' },
+  { range: '30,000 إلى 39,999', comm: '1,000' },
+  { range: '40,000 إلى 48,999', comm: '1,200' },
+  { range: '49,000 إلى 55,999', comm: '1,500' },
+  { range: '56,000 إلى 59,999', comm: '1,700' },
+  { range: '60,000 إلى 78,999', comm: '2,000' },
+  { range: '79,000 إلى 88,999', comm: '2,500' },
+  { range: '89,000 إلى 94,999', comm: '2,700' },
+  { range: '95,000 إلى 100,000', comm: '3,000' },
+];
+
 export default function App() {
   const [section, setSection] = useState<SectionKey>('sales');
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
@@ -126,7 +175,7 @@ export default function App() {
   const [dayKey, setDayKey] = useState<string>(todayKey());
   const [herderName, setHerderName] = useState<string>('');
   const [buyerName, setBuyerName] = useState<string>('');
-  const [qty, setQty] = useState<string>('0');
+  const [qty, setQty] = useState<string>('1');
   const [price, setPrice] = useState<string>('0');
   const [selectedFolderDay, setSelectedFolderDay] = useState<string | null>(null);
   const [toast, setToast] = useState<string>('');
@@ -158,7 +207,6 @@ export default function App() {
   const [voucherNote, setVoucherNote] = useState<string>('');
 
   // الإعدادات والنسخ الاحتياطي
-  const [rateInput, setRateInput] = useState<string>('5');
   const [currencyInput, setCurrencyInput] = useState<string>('ريال');
   const [backupText, setBackupText] = useState<string>('');
 
@@ -173,11 +221,9 @@ export default function App() {
       const def: AppSettings = { id: 'main', commissionRate: 5, currency: 'ريال' };
       await db.settings.put(def);
       setSettings(def);
-      setRateInput('5');
       setCurrencyInput('ريال');
     } else {
       setSettings(existing);
-      setRateInput(String(existing.commissionRate));
       setCurrencyInput(existing.currency);
     }
 
@@ -201,10 +247,17 @@ export default function App() {
     return () => window.removeEventListener('beforeinstallprompt', onInstall);
   }, []);
 
+  // معاينة فورية: المجبري = الجملة فقط، الرعوي = الجملة - الدلالة، الدلالة = شريحة الجملة
   const lineTotal = useMemo(
     () => Math.max(0, (Number(qty) || 0) * (Number(price) || 0)),
     [qty, price]
   );
+  const lineCommission = useMemo(() => calcTierCommission(lineTotal), [lineTotal]);
+  const lineHerderNet = useMemo(
+    () => Math.max(0, lineTotal - lineCommission),
+    [lineTotal, lineCommission]
+  );
+  const lineBuyerTotal = lineTotal;
 
   const totalSales = useMemo(() => sales.reduce((s, x) => s + x.total, 0), [sales]);
   const totalReceipts = useMemo(
@@ -216,28 +269,36 @@ export default function App() {
     [vouchers]
   );
   const totalCommission = useMemo(
-    () => (totalSales * settings.commissionRate) / 100,
-    [totalSales, settings.commissionRate]
+    () => sales.reduce((s, x) => s + getSaleCommission(x), 0),
+    [sales]
   );
 
   const dayFolders = useMemo(() => {
-    const map = new Map<string, { count: number; channels: number; total: number }>();
+    const map = new Map<
+      string,
+      { count: number; channels: number; total: number; comm: number }
+    >();
     for (const s of sales) {
-      const cur = map.get(s.dayKey) ?? { count: 0, channels: 0, total: 0 };
+      const cur = map.get(s.dayKey) ?? { count: 0, channels: 0, total: 0, comm: 0 };
       cur.count += 1;
       cur.channels += Number(s.qty) || 0;
       cur.total += s.total;
+      cur.comm += getSaleCommission(s);
       map.set(s.dayKey, cur);
     }
     return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
   }, [sales]);
 
+  // حساب الأرصدة: المجبري (عليه = الجملة فقط)، الرعوي (له = الجملة - الدلالة)
   const balancesByAccount = useMemo(() => {
     const map = new Map<number, { له: number; عليه: number }>();
     for (const a of accounts) {
       if (a.id != null) map.set(a.id, { له: 0, عليه: 0 });
     }
     for (const s of sales) {
+      const comm = getSaleCommission(s);
+
+      // المجبري: عليه = المبلغ الأساسي فقط (بدون إضافة دلالة)
       const buyerAcc = accounts.find(
         (a) => a.folder === 'buyer' && a.name.trim() === s.buyerName.trim()
       );
@@ -246,12 +307,14 @@ export default function App() {
         cur.عليه += s.total;
         map.set(buyerAcc.id, cur);
       }
+
+      // الرعوي: له = المبلغ الأساسي - الدلالة
       const herderAcc = accounts.find(
         (a) => a.folder === 'herder' && a.name.trim() === s.herderName.trim()
       );
       if (herderAcc?.id != null) {
         const cur = map.get(herderAcc.id) ?? { له: 0, عليه: 0 };
-        cur.له += s.total;
+        cur.له += Math.max(0, s.total - comm);
         map.set(herderAcc.id, cur);
       }
     }
@@ -290,13 +353,17 @@ export default function App() {
       return;
     }
 
+    const total = q * p;
+    const comm = calcTierCommission(total);
+
     await db.sales.add({
       dayKey,
       herderName: h,
       buyerName: b,
       qty: q,
       price: p,
-      total: q * p,
+      total,
+      commission: comm,
       createdAt: new Date().toISOString(),
     });
 
@@ -304,14 +371,14 @@ export default function App() {
     await ensureAccountExists(b, 'buyer');
 
     setBuyerName('');
-    setQty('0');
+    setQty('1');
     setPrice('0');
     setSelectedFolderDay(dayKey);
     await loadAll();
     notify(
       mode === 'next'
-        ? `تم حفظ الرعوي (${h}) ← جاهز للتالي`
-        : `تمت إضافة فاتورة للمجبري (${b})`
+        ? `تم الحفظ • دلالة الرعوي: ${formatNum(comm)} • الصافي: ${formatNum(total - comm)}`
+        : `تمت إضافة فاتورة للمجبري (${b}) • الدلالة: ${formatNum(comm)}`
     );
   };
 
@@ -469,7 +536,7 @@ export default function App() {
         return;
       }
     } catch {
-      // ننتقل للبدائل أدناه
+      // بديل تلقائي
     }
 
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
@@ -566,7 +633,7 @@ export default function App() {
     e.preventDefault();
     const next: AppSettings = {
       id: 'main',
-      commissionRate: Math.max(0, Number(rateInput) || 5),
+      commissionRate: settings.commissionRate,
       currency: currencyInput.trim() || 'ريال',
     };
     await db.settings.put(next);
@@ -591,7 +658,9 @@ export default function App() {
       return `إجمالي القبض: ${formatNum(totalReceipts)} • إجمالي الصرف: ${formatNum(totalPayments)}`;
     }
     if (section === 'commission') {
-      return `إجمالي دخل الدلايل (${settings.commissionRate}%): ${formatNum(totalCommission)}`;
+      return `إجمالي دخل الدلايل: ${formatNum(totalCommission)} • جملة المبيعات: ${formatNum(
+        totalSales
+      )}`;
     }
     if (section === 'settings') {
       return `الحسابات: ${accounts.length} • المبيعات: ${sales.length} • السندات: ${vouchers.length}`;
@@ -601,13 +670,15 @@ export default function App() {
         groupTotals.له
       )} • عليه: ${formatNum(groupTotals.عليه)}`;
     }
-    return `المبيعات المسجلة: ${sales.length} فاتورة • دلالة الرعوي ${settings.commissionRate}%`;
+    return `المبيعات: ${sales.length} • إجمالي الدلالة (من الرعوي): ${formatNum(
+      totalCommission
+    )}`;
   }, [
     section,
     totalReceipts,
     totalPayments,
     totalCommission,
-    settings.commissionRate,
+    totalSales,
     accounts.length,
     sales.length,
     vouchers.length,
@@ -633,7 +704,7 @@ export default function App() {
 
   return (
     <div dir="rtl" className="min-h-screen bg-slate-100 text-slate-900 pb-24">
-      {/* الترويسة الزرقاء مع أيقونة (م) */}
+      {/* الترويسة الزرقاء */}
       <header className="bg-gradient-to-l from-blue-800 via-blue-700 to-indigo-700 text-white px-3.5 pt-3.5 pb-2.5 shadow-md">
         <div className="max-w-3xl mx-auto space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -726,7 +797,7 @@ export default function App() {
                 المؤيد المريسي - تطبيق الحسابات التتبعية
               </div>
               <div className="text-xs text-blue-700">
-                جاهز للعمل • جميع البيانات تحفظ تلقائياً
+                جاهز للعمل • الدلالة تُخصم من الرعوي فقط ولا تُضاف على المجبري
               </div>
               <button
                 type="button"
@@ -750,9 +821,6 @@ export default function App() {
                   className="border border-slate-300 rounded-xl px-2.5 py-1 text-xs font-bold"
                 />
               </div>
-              <p className="text-[11px] text-slate-500">
-                أدخل قنوات الرعوي تباعاً، ثم اضغط &quot;حفظ الرعوي والانتقال للرعوي التالي&quot;.
-              </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
@@ -802,6 +870,24 @@ export default function App() {
                 </div>
               </div>
 
+              {/* معاينة فورية: المجبري بدون دلالة، الرعوي مخصوم منه الدلالة */}
+              {lineTotal > 0 && (
+                <div className="grid grid-cols-3 gap-2 text-center text-[11px] bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                  <div>
+                    <div className="text-amber-800 font-bold">الدلالة (دخل)</div>
+                    <div className="font-black text-amber-900">{formatNum(lineCommission)}</div>
+                  </div>
+                  <div>
+                    <div className="text-emerald-700 font-bold">للرعوي (له)</div>
+                    <div className="font-black text-emerald-800">{formatNum(lineHerderNet)}</div>
+                  </div>
+                  <div>
+                    <div className="text-rose-700 font-bold">للمجبري (عليه)</div>
+                    <div className="font-black text-rose-800">{formatNum(lineBuyerTotal)}</div>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -847,7 +933,7 @@ export default function App() {
                       className="w-full text-right border border-slate-200 rounded-xl p-3 flex items-center justify-between text-xs hover:bg-slate-50"
                     >
                       <span className="font-extrabold">
-                        📁 {d} ({info.count} عملية)
+                        📁 {d} ({info.count} عملية • دلالة {formatNum(info.comm)})
                       </span>
                       <span className="font-black text-emerald-700">
                         {formatNum(info.total)} {settings.currency}
@@ -858,14 +944,18 @@ export default function App() {
                     <div className="bg-slate-50 rounded-xl p-3 divide-y divide-slate-200 text-xs">
                       {sales
                         .filter((s) => s.dayKey === selectedFolderDay)
-                        .map((s) => (
-                          <div key={s.id} className="py-1.5 flex justify-between">
-                            <span>
-                              {s.herderName} ← {s.buyerName} ({s.qty} × {s.price})
-                            </span>
-                            <span className="font-bold">{formatNum(s.total)}</span>
-                          </div>
-                        ))}
+                        .map((s) => {
+                          const c = getSaleCommission(s);
+                          return (
+                            <div key={s.id} className="py-1.5 flex justify-between gap-2">
+                              <span>
+                                {s.herderName} ← {s.buyerName} ({s.qty} × {s.price}) • دلالة:{' '}
+                                <strong className="text-amber-700">{formatNum(c)}</strong>
+                              </span>
+                              <span className="font-bold">{formatNum(s.total)}</span>
+                            </div>
+                          );
+                        })}
                     </div>
                   )}
                 </div>
@@ -885,7 +975,11 @@ export default function App() {
                 <div>
                   <h2 className="font-black text-base">{FOLDER_LABELS[activeFolder]}</h2>
                   <p className="text-[11px] text-slate-500">
-                    اضغط على الحساب لفتح كشفه • اضغط مطولاً للنقل أو الحذف
+                    {activeFolder === 'herder'
+                      ? 'للرعوي (له) = مبلغ البيع - الدلالة'
+                      : activeFolder === 'buyer'
+                      ? 'للمجبري (عليه) = مبلغ البيع فقط (بدون دلالة)'
+                      : 'اضغط على الحساب لفتح كشفه • اضغط مطولاً للنقل أو الحذف'}
                   </p>
                 </div>
               </div>
@@ -1089,60 +1183,76 @@ export default function App() {
           </div>
         )}
 
-        {/* 7. دخل الدلايل (5%) */}
+        {/* 7. دخل الدلايل حسب الشرائح */}
         {section === 'commission' && (
-          <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
-            <h2 className="font-black text-base">
-              دخل الدلايل ({settings.commissionRate}% من مبيعات الرعوي)
-            </h2>
-            <p className="text-xs text-slate-500">
-              مثال: لكل 100,000 ريال مبيعات رعوي، دلالة الزبون 5,000 ريال.
-            </p>
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
-                <div className="text-xs text-slate-500">جملة المبيعات</div>
-                <div className="text-base font-black mt-1">{formatNum(totalSales)}</div>
-              </div>
-              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
-                <div className="text-xs text-emerald-700">
-                  إجمالي الدلالة ({settings.commissionRate}%)
+          <div className="space-y-3.5">
+            <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
+              <h2 className="font-black text-base">دخل الدلايل (مخصومة من الرعوي فقط)</h2>
+              <p className="text-xs text-slate-500">
+                تُخصم الدلالة من مبلغ الرعوي وتُضاف إلى دخل الدلايل، بينما يبقى حساب المجبري على
+                مبلغ البيع الأساسي فقط.
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  <div className="text-xs text-slate-500">جملة المبيعات</div>
+                  <div className="text-base font-black mt-1">{formatNum(totalSales)}</div>
                 </div>
-                <div className="text-base font-black text-emerald-800 mt-1">
-                  {formatNum(totalCommission)}
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                  <div className="text-xs text-emerald-700">إجمالي دخل الدلايل</div>
+                  <div className="text-base font-black text-emerald-800 mt-1">
+                    {formatNum(totalCommission)}
+                  </div>
                 </div>
               </div>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right border-collapse">
-                <thead>
-                  <tr className="bg-slate-100 text-slate-700">
-                    <th className="p-2">التاريخ</th>
-                    <th className="p-2">عدد القنوات</th>
-                    <th className="p-2">جملة المبيع</th>
-                    <th className="p-2">الدلالة ({settings.commissionRate}%)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {dayFolders.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="p-5 text-center text-slate-400">
-                        لا توجد مبيعات لاحتساب الدلالة بعد.
-                      </td>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right border-collapse">
+                  <thead>
+                    <tr className="bg-slate-100 text-slate-700">
+                      <th className="p-2">التاريخ</th>
+                      <th className="p-2">العدد</th>
+                      <th className="p-2">جملة المبيع</th>
+                      <th className="p-2">الدلالة (دخل)</th>
                     </tr>
-                  ) : (
-                    dayFolders.map(([d, info]) => (
-                      <tr key={d} className="border-t border-slate-100">
-                        <td className="p-2 font-bold">{d}</td>
-                        <td className="p-2">{info.channels}</td>
-                        <td className="p-2">{formatNum(info.total)}</td>
-                        <td className="p-2 font-bold text-emerald-700">
-                          {formatNum((info.total * settings.commissionRate) / 100)}
+                  </thead>
+                  <tbody>
+                    {dayFolders.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="p-5 text-center text-slate-400">
+                          لا توجد مبيعات لاحتساب الدلالة بعد.
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      dayFolders.map(([d, info]) => (
+                        <tr key={d} className="border-t border-slate-100">
+                          <td className="p-2 font-bold">{d}</td>
+                          <td className="p-2">{info.channels}</td>
+                          <td className="p-2">{formatNum(info.total)}</td>
+                          <td className="p-2 font-bold text-emerald-700">
+                            {formatNum(info.comm)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* جدول الشرائح المعتمد */}
+            <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-2">
+              <h3 className="font-black text-sm">جدول شرائح الدلالة المعتمد</h3>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-xs">
+                {TIERS_TABLE.map((row) => (
+                  <div
+                    key={row.range}
+                    className="flex justify-between bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5"
+                  >
+                    <span className="text-slate-600">{row.range}</span>
+                    <span className="font-black text-blue-800">{row.comm}</span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         )}
@@ -1183,33 +1293,20 @@ export default function App() {
               onSubmit={handleSaveSettings}
               className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5"
             >
-              <div className="font-black text-sm">إعدادات الدلالة والعملة</div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-bold mb-1">نسبة الدلالة (%)</label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={rateInput}
-                    onChange={(e) => setRateInput(e.target.value)}
-                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold mb-1">العملة</label>
-                  <input
-                    value={currencyInput}
-                    onChange={(e) => setCurrencyInput(e.target.value)}
-                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
-                  />
-                </div>
+              <div className="font-black text-sm">العملة</div>
+              <div className="flex gap-2">
+                <input
+                  value={currencyInput}
+                  onChange={(e) => setCurrencyInput(e.target.value)}
+                  className="flex-1 border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
+                />
+                <button
+                  type="submit"
+                  className="bg-blue-700 text-white text-xs font-extrabold px-4 py-2 rounded-xl"
+                >
+                  حفظ
+                </button>
               </div>
-              <button
-                type="submit"
-                className="bg-blue-700 text-white text-xs font-extrabold px-4 py-2 rounded-xl"
-              >
-                حفظ الإعدادات
-              </button>
             </form>
 
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
