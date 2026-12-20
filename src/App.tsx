@@ -103,6 +103,14 @@ function sectionToFolder(sec: SectionKey): AccountFolder {
   return 'buyer';
 }
 
+function escapeHtml(value: string) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 export default function App() {
   const [section, setSection] = useState<SectionKey>('sales');
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
@@ -143,7 +151,7 @@ export default function App() {
 
   // السندات (قبض / صرف)
   const [showVoucherForm, setShowVoucherForm] = useState<boolean>(false);
-  const [voucherKind, setVoucherKind] = useState<VoucherKind>('receipt');
+  const [voucherKind, setVoucherKind] = useState<VoucherKind>('payment');
   const [voucherAccountId, setVoucherAccountId] = useState<string>('');
   const [voucherMethod, setVoucherMethod] = useState<'cash' | 'transfer'>('cash');
   const [voucherAmount, setVoucherAmount] = useState<string>('');
@@ -156,7 +164,7 @@ export default function App() {
 
   const notify = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(''), 2500);
+    window.setTimeout(() => setToast(''), 2600);
   };
 
   const loadAll = async () => {
@@ -372,6 +380,127 @@ export default function App() {
     setShowVoucherForm(false);
     await loadAll();
     notify(voucherKind === 'receipt' ? 'تم ترحيل سند القبض' : 'تم ترحيل سند الصرف');
+  };
+
+  const buildVouchersReport = () => {
+    const net = totalReceipts - totalPayments;
+    const textSummary = [
+      `المؤيد المريسي - كشف السندات (${todayKey()})`,
+      `إجمالي القبض: ${formatNum(totalReceipts)} ${settings.currency}`,
+      `إجمالي الصرف: ${formatNum(totalPayments)} ${settings.currency}`,
+      `الصافي: ${formatNum(net)} ${settings.currency}`,
+      ...vouchers.map(
+        (v, i) =>
+          `${i + 1}. ${v.kind === 'receipt' ? 'قبض' : 'صرف'} | ${v.accountName} | ${
+            v.method === 'cash' ? 'نقدي' : 'تحويل'
+          } | ${formatNum(v.amount)} ${settings.currency}${v.note ? ` (${v.note})` : ''}`
+      ),
+    ].join('\n');
+
+    const rowsHtml = vouchers
+      .map(
+        (v, idx) => `
+        <tr>
+          <td>${idx + 1}</td>
+          <td>${v.kind === 'receipt' ? 'قبض' : 'صرف'}</td>
+          <td>${escapeHtml(v.accountName)}</td>
+          <td>${v.method === 'cash' ? 'نقدي' : 'تحويل'}</td>
+          <td>${formatNum(v.amount)} ${escapeHtml(settings.currency)}</td>
+          <td>${escapeHtml(v.note || '-')}</td>
+        </tr>`
+      )
+      .join('');
+
+    const html = `<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <title>كشف السندات - المؤيد المريسي</title>
+  <style>
+    body { font-family: Tahoma, Arial, sans-serif; padding: 20px; color: #0f172a; }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    .meta { color: #475569; font-size: 12px; margin-bottom: 14px; }
+    .summary { display: flex; gap: 12px; margin-bottom: 16px; }
+    .box { flex: 1; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; font-size: 13px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: right; }
+    th { background: #1d4ed8; color: #fff; }
+  </style>
+</head>
+<body>
+  <h1>المؤيد المريسي — كشف المستلم والمنصرف</h1>
+  <div class="meta">التاريخ: ${todayKey()} • العملة: ${escapeHtml(settings.currency)}</div>
+  <div class="summary">
+    <div class="box">إجمالي القبض: <strong>${formatNum(totalReceipts)}</strong></div>
+    <div class="box">إجمالي الصرف: <strong>${formatNum(totalPayments)}</strong></div>
+    <div class="box">الصافي: <strong>${formatNum(net)}</strong></div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>#</th><th>النوع</th><th>الحساب</th><th>الطريقة</th><th>المبلغ</th><th>البيان</th>
+      </tr>
+    </thead>
+    <tbody>${rowsHtml || '<tr><td colspan="6">لا توجد سندات</td></tr>'}</tbody>
+  </table>
+</body>
+</html>`;
+
+    return { textSummary, html };
+  };
+
+  const handleExportVouchersPdf = async () => {
+    const { textSummary, html } = buildVouchersReport();
+    const fileName = `vouchers-${todayKey()}.html`;
+
+    try {
+      const file = new File([html], fileName, { type: 'text/html;charset=utf-8' });
+      const nav = navigator as Navigator & {
+        canShare?: (data: ShareData) => boolean;
+        share?: (data: ShareData) => Promise<void>;
+      };
+      if (nav.share && nav.canShare?.({ files: [file] })) {
+        await nav.share({
+          title: 'كشف السندات - المؤيد المريسي',
+          text: textSummary,
+          files: [file],
+        });
+        notify('تم تجهيز ملف التقرير للمشاركة أو الحفظ');
+        return;
+      }
+    } catch {
+      // ننتقل للبدائل أدناه
+    }
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+
+    try {
+      await navigator.clipboard?.writeText(textSummary);
+    } catch {
+      // تجاهل
+    }
+
+    try {
+      window.print();
+    } catch {
+      // تجاهل
+    }
+
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    notify('تم تنزيل التقرير ونسخ ملخصه للحافظة');
+  };
+
+  const handleShareWhatsApp = () => {
+    const { textSummary } = buildVouchersReport();
+    const encoded = encodeURIComponent(textSummary);
+    window.open(`https://wa.me/?text=${encoded}`, '_blank', 'noopener,noreferrer');
   };
 
   const handleExportBackup = async () => {
@@ -843,7 +972,7 @@ export default function App() {
                   سندات يومية بالتاريخ والعنوان مع تصدير PDF وواتساب
                 </p>
               </div>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -866,10 +995,17 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={handleExportVouchersPdf}
                   className="bg-slate-800 text-white text-xs font-extrabold px-3 py-2 rounded-xl"
                 >
                   PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShareWhatsApp}
+                  className="bg-green-700 text-white text-xs font-extrabold px-3 py-2 rounded-xl"
+                >
+                  واتساب
                 </button>
               </div>
             </div>
