@@ -1,14 +1,23 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Dexie, { type Table } from 'dexie';
 
-type TabKey = 'sales' | 'accounts' | 'vouchers' | 'commission' | 'settings';
-type AccountGroup = 'buyer' | 'customer' | 'debt';
+type SectionKey =
+  | 'sales'
+  | 'herder'
+  | 'buyer'
+  | 'customers'
+  | 'debts'
+  | 'vouchers'
+  | 'commission'
+  | 'settings';
+
+type AccountFolder = 'herder' | 'buyer' | 'customers' | 'debts';
 type VoucherKind = 'receipt' | 'payment';
 
 interface AccountItem {
   id?: number;
   name: string;
-  group: AccountGroup;
+  folder: AccountFolder;
   phone?: string;
   note?: string;
   createdAt: string;
@@ -18,7 +27,7 @@ interface SaleEntry {
   id?: number;
   dayKey: string;
   herderName: string; // الرعوي
-  buyerName: string; // المجري
+  buyerName: string; // المجبري
   qty: number;
   price: number;
   total: number;
@@ -38,7 +47,7 @@ interface VoucherEntry {
 
 interface AppSettings {
   id: string;
-  commissionRate: number; // افتراضي 5%
+  commissionRate: number;
   currency: string;
 }
 
@@ -49,9 +58,9 @@ class AlmoyedDB extends Dexie {
   settings!: Table<AppSettings, string>;
 
   constructor() {
-    super('AlmoyedAccountsV2');
+    super('AlmoyedAccountsV4');
     this.version(1).stores({
-      accounts: '++id, name, group, createdAt',
+      accounts: '++id, name, folder, createdAt',
       sales: '++id, dayKey, herderName, buyerName, createdAt',
       vouchers: '++id, kind, accountId, createdAt',
       settings: 'id',
@@ -61,69 +70,107 @@ class AlmoyedDB extends Dexie {
 
 const db = new AlmoyedDB();
 
-function formatMoney(n: number, currency = 'ر.ي') {
-  return `${Math.round(n).toLocaleString('ar-EG')} ${currency}`;
+function formatNum(n: number) {
+  return Math.round(n).toLocaleString('en-US');
 }
 
 function todayKey() {
   return new Date().toISOString().slice(0, 10);
 }
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('sales');
-  const [online, setOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
+const SECTIONS: { key: SectionKey; label: string; icon: string }[] = [
+  { key: 'sales', label: '1. المبيعات', icon: '🧾' },
+  { key: 'herder', label: '2. حساب الرعوي', icon: '🐑' },
+  { key: 'buyer', label: '3. حساب المجبري', icon: '🤝' },
+  { key: 'customers', label: '4. العملاء', icon: '👥' },
+  { key: 'debts', label: '5. الديون', icon: '📌' },
+  { key: 'vouchers', label: '6. المستلم والمنصرف', icon: '💸' },
+  { key: 'commission', label: '7. دخل الدلايل (5%)', icon: '📊' },
+  { key: 'settings', label: '8. الإعدادات', icon: '⚙️' },
+];
 
-  // البيانات
+const FOLDER_LABELS: Record<AccountFolder, string> = {
+  herder: 'حساب الرعوي',
+  buyer: 'حساب المجبري',
+  customers: 'حساب العملاء',
+  debts: 'حساب الديون',
+};
+
+function sectionToFolder(sec: SectionKey): AccountFolder {
+  if (sec === 'herder') return 'herder';
+  if (sec === 'customers') return 'customers';
+  if (sec === 'debts') return 'debts';
+  return 'buyer';
+}
+
+export default function App() {
+  const [section, setSection] = useState<SectionKey>('sales');
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [sales, setSales] = useState<SaleEntry[]>([]);
   const [vouchers, setVouchers] = useState<VoucherEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
     id: 'main',
     commissionRate: 5,
-    currency: 'ر.ي',
+    currency: 'ريال',
   });
 
-  // نموذج المبيعات المتتابع (الرعوي يبقى ثابتاً)
+  // إدخال المبيعات المتتابع
   const [dayKey, setDayKey] = useState<string>(todayKey());
   const [herderName, setHerderName] = useState<string>('');
   const [buyerName, setBuyerName] = useState<string>('');
-  const [qty, setQty] = useState<string>('1');
-  const [price, setPrice] = useState<string>('');
-  const [selectedDayFolder, setSelectedDayFolder] = useState<string>(todayKey());
+  const [qty, setQty] = useState<string>('0');
+  const [price, setPrice] = useState<string>('0');
+  const [selectedFolderDay, setSelectedFolderDay] = useState<string | null>(null);
   const [toast, setToast] = useState<string>('');
 
-  // تبويب الحسابات
-  const [accountGroup, setAccountGroup] = useState<AccountGroup>('buyer');
-  const [showAddAccount, setShowAddAccount] = useState<boolean>(false);
+  // نافذة طريقة التثبيت
+  const [showInstallModal, setShowInstallModal] = useState<boolean>(false);
+  const [deferredPrompt, setDeferredPrompt] = useState<
+    (Event & { prompt?: () => Promise<void> }) | null
+  >(null);
+
+  // نافذة إضافة حساب جديد
+  const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
   const [newAccName, setNewAccName] = useState<string>('');
+  const [newAccFolder, setNewAccFolder] = useState<AccountFolder>('buyer');
   const [newAccPhone, setNewAccPhone] = useState<string>('');
   const [newAccNote, setNewAccNote] = useState<string>('');
-  const [statementAccountId, setStatementAccountId] = useState<number | null>(null);
 
-  // تبويب السندات
+  // إجراءات الحساب (كشف / نقل / حذف)
+  const [statementAcc, setStatementAcc] = useState<AccountItem | null>(null);
+  const [actionAcc, setActionAcc] = useState<AccountItem | null>(null);
+  const longPressTimer = useRef<number | null>(null);
+
+  // السندات (قبض / صرف)
+  const [showVoucherForm, setShowVoucherForm] = useState<boolean>(false);
   const [voucherKind, setVoucherKind] = useState<VoucherKind>('receipt');
   const [voucherAccountId, setVoucherAccountId] = useState<string>('');
   const [voucherMethod, setVoucherMethod] = useState<'cash' | 'transfer'>('cash');
   const [voucherAmount, setVoucherAmount] = useState<string>('');
   const [voucherNote, setVoucherNote] = useState<string>('');
 
-  // النسخ الاحتياطي النصي
+  // الإعدادات والنسخ الاحتياطي
+  const [rateInput, setRateInput] = useState<string>('5');
+  const [currencyInput, setCurrencyInput] = useState<string>('ريال');
   const [backupText, setBackupText] = useState<string>('');
 
   const notify = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(''), 2600);
+    window.setTimeout(() => setToast(''), 2500);
   };
 
   const loadAll = async () => {
-    const existingSettings = await db.settings.get('main');
-    if (!existingSettings) {
-      await db.settings.put({ id: 'main', commissionRate: 5, currency: 'ر.ي' });
-      setSettings({ id: 'main', commissionRate: 5, currency: 'ر.ي' });
+    const existing = await db.settings.get('main');
+    if (!existing) {
+      const def: AppSettings = { id: 'main', commissionRate: 5, currency: 'ريال' };
+      await db.settings.put(def);
+      setSettings(def);
+      setRateInput('5');
+      setCurrencyInput('ريال');
     } else {
-      setSettings(existingSettings);
+      setSettings(existing);
+      setRateInput(String(existing.commissionRate));
+      setCurrencyInput(existing.currency);
     }
 
     const [accs, sls, vcs] = await Promise.all([
@@ -138,164 +185,166 @@ export default function App() {
 
   useEffect(() => {
     loadAll();
-    const onUp = () => setOnline(true);
-    const onDown = () => setOnline(false);
-    window.addEventListener('online', onUp);
-    window.addEventListener('offline', onDown);
-    return () => {
-      window.removeEventListener('online', onUp);
-      window.removeEventListener('offline', onDown);
+    const onInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredPrompt(e as Event & { prompt?: () => Promise<void> });
     };
+    window.addEventListener('beforeinstallprompt', onInstall);
+    return () => window.removeEventListener('beforeinstallprompt', onInstall);
   }, []);
 
-  // حسابات الأرصدة (له / عليه)
-  const balancesByAccount = useMemo(() => {
-    const map = new Map<number, { له: number; عليه: number; صافي: number }>();
-    for (const acc of accounts) {
-      if (acc.id != null) map.set(acc.id, { له: 0, عليه: 0, صافي: 0 });
-    }
-
-    for (const s of sales) {
-      const matched = accounts.find(
-        (a) => a.name.trim() === s.buyerName.trim()
-      );
-      if (matched?.id != null) {
-        const cur = map.get(matched.id) ?? { له: 0, عليه: 0, صافي: 0 };
-        cur.عليه += s.total;
-        cur.صافي = cur.عليه - cur.له;
-        map.set(matched.id, cur);
-      }
-    }
-
-    for (const v of vouchers) {
-      const cur = map.get(v.accountId) ?? { له: 0, عليه: 0, صافي: 0 };
-      if (v.kind === 'receipt') {
-        cur.له += v.amount;
-      } else {
-        cur.عليه += v.amount;
-      }
-      cur.صافي = cur.عليه - cur.له;
-      map.set(v.accountId, cur);
-    }
-
-    return map;
-  }, [accounts, sales, vouchers]);
-
-  const totalSales = useMemo(
-    () => sales.reduce((acc, s) => acc + s.total, 0),
-    [sales]
+  const lineTotal = useMemo(
+    () => Math.max(0, (Number(qty) || 0) * (Number(price) || 0)),
+    [qty, price]
   );
 
+  const totalSales = useMemo(() => sales.reduce((s, x) => s + x.total, 0), [sales]);
   const totalReceipts = useMemo(
-    () =>
-      vouchers
-        .filter((v) => v.kind === 'receipt')
-        .reduce((acc, v) => acc + v.amount, 0),
+    () => vouchers.filter((v) => v.kind === 'receipt').reduce((s, x) => s + x.amount, 0),
     [vouchers]
   );
-
   const totalPayments = useMemo(
-    () =>
-      vouchers
-        .filter((v) => v.kind === 'payment')
-        .reduce((acc, v) => acc + v.amount, 0),
+    () => vouchers.filter((v) => v.kind === 'payment').reduce((s, x) => s + x.amount, 0),
     [vouchers]
   );
-
   const totalCommission = useMemo(
     () => (totalSales * settings.commissionRate) / 100,
     [totalSales, settings.commissionRate]
   );
 
   const dayFolders = useMemo(() => {
-    const map = new Map<string, { count: number; total: number; herders: Set<string> }>();
+    const map = new Map<string, { count: number; channels: number; total: number }>();
     for (const s of sales) {
-      const entry = map.get(s.dayKey) ?? {
-        count: 0,
-        total: 0,
-        herders: new Set<string>(),
-      };
-      entry.count += 1;
-      entry.total += s.total;
-      if (s.herderName.trim()) entry.herders.add(s.herderName.trim());
-      map.set(s.dayKey, entry);
+      const cur = map.get(s.dayKey) ?? { count: 0, channels: 0, total: 0 };
+      cur.count += 1;
+      cur.channels += Number(s.qty) || 0;
+      cur.total += s.total;
+      map.set(s.dayKey, cur);
     }
     return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
   }, [sales]);
 
-  const lineTotal = useMemo(() => {
-    const q = Number(qty) || 0;
-    const p = Number(price) || 0;
-    return Math.max(0, q * p);
-  }, [qty, price]);
+  const balancesByAccount = useMemo(() => {
+    const map = new Map<number, { له: number; عليه: number }>();
+    for (const a of accounts) {
+      if (a.id != null) map.set(a.id, { له: 0, عليه: 0 });
+    }
+    for (const s of sales) {
+      const buyerAcc = accounts.find(
+        (a) => a.folder === 'buyer' && a.name.trim() === s.buyerName.trim()
+      );
+      if (buyerAcc?.id != null) {
+        const cur = map.get(buyerAcc.id) ?? { له: 0, عليه: 0 };
+        cur.عليه += s.total;
+        map.set(buyerAcc.id, cur);
+      }
+      const herderAcc = accounts.find(
+        (a) => a.folder === 'herder' && a.name.trim() === s.herderName.trim()
+      );
+      if (herderAcc?.id != null) {
+        const cur = map.get(herderAcc.id) ?? { له: 0, عليه: 0 };
+        cur.له += s.total;
+        map.set(herderAcc.id, cur);
+      }
+    }
+    for (const v of vouchers) {
+      const cur = map.get(v.accountId) ?? { له: 0, عليه: 0 };
+      if (v.kind === 'receipt') cur.له += v.amount;
+      else cur.عليه += v.amount;
+      map.set(v.accountId, cur);
+    }
+    return map;
+  }, [accounts, sales, vouchers]);
 
-  // حفظ سطر مبيع مع إبقاء اسم الرعوي ثابتاً
-  const handleSaveSale = async (keepHerderFocus = true) => {
+  const ensureAccountExists = async (name: string, folder: AccountFolder) => {
+    const clean = name.trim();
+    if (!clean) return;
+    const exists = accounts.some(
+      (a) => a.folder === folder && a.name.trim().toLowerCase() === clean.toLowerCase()
+    );
+    if (!exists) {
+      await db.accounts.add({
+        name: clean,
+        folder,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  };
+
+  const handleSaveSale = async (mode: 'next' | 'invoice') => {
     const h = herderName.trim();
     const b = buyerName.trim();
     const q = Number(qty);
     const p = Number(price);
 
     if (!h || !b || !Number.isFinite(q) || q <= 0 || !Number.isFinite(p) || p <= 0) {
-      notify('أدخل اسم الرعوي والمجري والعدد والسعر بشكل صحيح');
+      notify('أدخل اسم الرعوي والمجبري والعدد والسعر');
       return;
     }
 
-    const total = q * p;
     await db.sales.add({
       dayKey,
       herderName: h,
       buyerName: b,
       qty: q,
       price: p,
-      total,
+      total: q * p,
       createdAt: new Date().toISOString(),
     });
 
-    // إنشاء حساب للمجري تلقائياً إذا لم يكن موجوداً
-    const exists = accounts.some(
-      (a) => a.name.trim().toLowerCase() === b.toLowerCase()
-    );
-    if (!exists) {
-      await db.accounts.add({
-        name: b,
-        group: 'buyer',
-        createdAt: new Date().toISOString(),
-      });
-    }
+    await ensureAccountExists(h, 'herder');
+    await ensureAccountExists(b, 'buyer');
 
     setBuyerName('');
-    setQty('1');
-    setPrice('');
-    setSelectedDayFolder(dayKey);
+    setQty('0');
+    setPrice('0');
+    setSelectedFolderDay(dayKey);
     await loadAll();
-    notify(keepHerderFocus ? `تم حفظ مبيعات الرعوي (${h}) ← جاهز للتالي` : 'تم حفظ المبيع');
+    notify(
+      mode === 'next'
+        ? `تم حفظ الرعوي (${h}) ← جاهز للتالي`
+        : `تمت إضافة فاتورة للمجبري (${b})`
+    );
   };
 
-  const handleFinishHerderDay = () => {
-    setHerderName('');
-    setBuyerName('');
-    setQty('1');
-    setPrice('');
-    notify('تم إتمام مبيعات الرعوي لليوم');
+  const openAddAccountModal = (defaultFolder?: AccountFolder) => {
+    setNewAccFolder(defaultFolder ?? sectionToFolder(section));
+    setNewAccName('');
+    setNewAccPhone('');
+    setNewAccNote('');
+    setShowAccountModal(true);
   };
 
-  const handleAddAccount = async (e: React.FormEvent) => {
+  const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAccName.trim()) return;
     await db.accounts.add({
       name: newAccName.trim(),
-      group: accountGroup,
+      folder: newAccFolder,
       phone: newAccPhone.trim() || undefined,
       note: newAccNote.trim() || undefined,
       createdAt: new Date().toISOString(),
     });
-    setNewAccName('');
-    setNewAccPhone('');
-    setNewAccNote('');
-    setShowAddAccount(false);
+    setShowAccountModal(false);
     await loadAll();
-    notify('تمت إضافة الحساب');
+    notify(`تمت إضافة الحساب في ${FOLDER_LABELS[newAccFolder]}`);
+  };
+
+  const handleMoveAccount = async (acc: AccountItem, target: AccountFolder) => {
+    if (acc.id == null) return;
+    await db.accounts.update(acc.id, { folder: target });
+    setActionAcc(null);
+    await loadAll();
+    notify(`تم نقل الحساب إلى ${FOLDER_LABELS[target]}`);
+  };
+
+  const handleDeleteAccount = async (acc: AccountItem) => {
+    if (acc.id == null) return;
+    await db.accounts.delete(acc.id);
+    if (statementAcc?.id === acc.id) setStatementAcc(null);
+    setActionAcc(null);
+    await loadAll();
+    notify('تم حذف الحساب');
   };
 
   const handleAddVoucher = async (e: React.FormEvent) => {
@@ -317,27 +366,26 @@ export default function App() {
       note: voucherNote.trim() || undefined,
       createdAt: new Date().toISOString(),
     });
+
     setVoucherAmount('');
     setVoucherNote('');
+    setShowVoucherForm(false);
     await loadAll();
-    notify(voucherKind === 'receipt' ? 'تم تسجيل سند القبض' : 'تم تسجيل سند الصرف');
+    notify(voucherKind === 'receipt' ? 'تم ترحيل سند القبض' : 'تم ترحيل سند الصرف');
   };
 
   const handleExportBackup = async () => {
-    const payload = {
-      exportedAt: new Date().toISOString(),
-      settings,
-      accounts,
-      sales,
-      vouchers,
-    };
-    const text = JSON.stringify(payload, null, 2);
+    const text = JSON.stringify(
+      { exportedAt: new Date().toISOString(), settings, accounts, sales, vouchers },
+      null,
+      2
+    );
     setBackupText(text);
     try {
       await navigator.clipboard?.writeText(text);
-      notify('تم إنشاء النسخة الاحتياطية ونسخها للحافظة');
+      notify('تم إنشاء النسخة الاحتياطية ونسخها');
     } catch {
-      notify('تم إنشاء النسخة الاحتياطية النصية');
+      notify('تم إنشاء النسخة الاحتياطية');
     }
   };
 
@@ -373,661 +421,832 @@ export default function App() {
             await db.settings.put({
               id: 'main',
               commissionRate: Number(parsed.settings.commissionRate) || 5,
-              currency: parsed.settings.currency || 'ر.ي',
+              currency: parsed.settings.currency || 'ريال',
             });
           }
         }
       );
       await loadAll();
-      notify('تمت استعادة النسخة الاحتياطية بنجاح');
+      notify('تمت استعادة البيانات بنجاح');
     } catch {
       notify('نص النسخة الاحتياطية غير صالح');
     }
   };
 
-  const handleSaveSettings = async (rate: number, currency: string) => {
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
     const next: AppSettings = {
       id: 'main',
-      commissionRate: Math.max(0, rate),
-      currency: currency.trim() || 'ر.ي',
+      commissionRate: Math.max(0, Number(rateInput) || 5),
+      currency: currencyInput.trim() || 'ريال',
     };
     await db.settings.put(next);
     setSettings(next);
     notify('تم حفظ الإعدادات');
   };
 
-  const filteredAccounts = accounts.filter((a) => a.group === accountGroup);
-  const selectedStatementAccount = accounts.find((a) => a.id === statementAccountId) || null;
+  const activeFolder = sectionToFolder(section);
+  const activeAccounts = accounts.filter((a) => a.folder === activeFolder);
+  const groupTotals = activeAccounts.reduce(
+    (acc, item) => {
+      const b = (item.id != null && balancesByAccount.get(item.id)) || { له: 0, عليه: 0 };
+      acc.له += b.له;
+      acc.عليه += b.عليه;
+      return acc;
+    },
+    { له: 0, عليه: 0 }
+  );
+
+  const bottomSummaryText = useMemo(() => {
+    if (section === 'vouchers') {
+      return `إجمالي القبض: ${formatNum(totalReceipts)} • إجمالي الصرف: ${formatNum(totalPayments)}`;
+    }
+    if (section === 'commission') {
+      return `إجمالي دخل الدلايل (${settings.commissionRate}%): ${formatNum(totalCommission)}`;
+    }
+    if (section === 'settings') {
+      return `الحسابات: ${accounts.length} • المبيعات: ${sales.length} • السندات: ${vouchers.length}`;
+    }
+    if (['herder', 'buyer', 'customers', 'debts'].includes(section)) {
+      return `${FOLDER_LABELS[activeFolder]} (${activeAccounts.length}) • له: ${formatNum(
+        groupTotals.له
+      )} • عليه: ${formatNum(groupTotals.عليه)}`;
+    }
+    return `المبيعات المسجلة: ${sales.length} فاتورة • دلالة الرعوي ${settings.commissionRate}%`;
+  }, [
+    section,
+    totalReceipts,
+    totalPayments,
+    totalCommission,
+    settings.commissionRate,
+    accounts.length,
+    sales.length,
+    vouchers.length,
+    activeFolder,
+    activeAccounts.length,
+    groupTotals.له,
+    groupTotals.عليه,
+  ]);
+
+  const startLongPress = (acc: AccountItem) => {
+    if (longPressTimer.current) window.clearTimeout(longPressTimer.current);
+    longPressTimer.current = window.setTimeout(() => {
+      setActionAcc(acc);
+    }, 550);
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimer.current) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+  };
 
   return (
     <div dir="rtl" className="min-h-screen bg-slate-100 text-slate-900 pb-24">
-      {/* الترويسة الزرقاء */}
-      <header className="sticky top-0 z-30 bg-gradient-to-l from-blue-800 via-blue-700 to-indigo-700 text-white shadow-md">
-        <div className="max-w-3xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
-          <div>
-            <h1 className="text-lg font-extrabold tracking-tight">المؤيد المريسي</h1>
-            <p className="text-xs text-blue-100">
-              تطبيق حسابات ومبيعات • حفظ فوري (Offline-First)
-            </p>
+      {/* الترويسة الزرقاء مع أيقونة (م) */}
+      <header className="bg-gradient-to-l from-blue-800 via-blue-700 to-indigo-700 text-white px-3.5 pt-3.5 pb-2.5 shadow-md">
+        <div className="max-w-3xl mx-auto space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center text-lg font-black">
+                م
+              </div>
+              <div>
+                <h1 className="text-lg font-black leading-tight">المؤيد المريسي</h1>
+                <p className="text-[11px] text-blue-100">تطبيق حسابات ومبيعات • حفظ فوري</p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 text-xs font-extrabold">
+              <button
+                type="button"
+                onClick={() => setSection('sales')}
+                className={`px-3 py-1.5 rounded-xl ${
+                  section === 'sales' ? 'bg-blue-500/80 ring-1 ring-white/40' : 'bg-white/15'
+                }`}
+              >
+                التطبيق
+              </button>
+              <button
+                type="button"
+                onClick={() => setSection('sales')}
+                className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25"
+              >
+                مبيعات
+              </button>
+              <button
+                type="button"
+                onClick={() => setSection('vouchers')}
+                className={`px-3 py-1.5 rounded-xl ${
+                  section === 'vouchers' ? 'bg-blue-500/80 ring-1 ring-white/40' : 'bg-white/15'
+                }`}
+              >
+                قبض/صرف
+              </button>
+              <button
+                type="button"
+                onClick={() => setSection('settings')}
+                className={`px-3 py-1.5 rounded-xl ${
+                  section === 'settings' ? 'bg-blue-500/80 ring-1 ring-white/40' : 'bg-white/15'
+                }`}
+              >
+                الإعدادات
+              </button>
+            </div>
           </div>
-          <span
-            className={`px-3 py-1 rounded-full text-xs font-bold ${
-              online ? 'bg-emerald-500 text-white' : 'bg-amber-500 text-slate-950'
-            }`}
-          >
-            {online ? 'متصل' : 'أوفلاين'}
-          </span>
+
+          {/* شريط التبويبات المرقّم (1 - 8) */}
+          <div className="flex gap-1.5 overflow-x-auto pb-1">
+            {SECTIONS.map((tab) => {
+              const active = section === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => {
+                    setSection(tab.key);
+                    setStatementAcc(null);
+                  }}
+                  className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-extrabold transition ${
+                    active
+                      ? 'bg-white text-blue-800 shadow-sm'
+                      : 'bg-white/15 text-white hover:bg-white/25'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </header>
 
-      {/* إشعار سريع */}
       {toast && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white text-xs font-bold px-4 py-2.5 rounded-full shadow-lg">
+        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white text-xs font-bold px-4 py-2 rounded-full shadow-lg">
           {toast}
         </div>
       )}
 
-      <main className="max-w-3xl mx-auto px-3.5 pt-4 space-y-4">
-        {/* شريط ملخص سريع */}
-        <section className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          <div className="bg-white rounded-2xl p-3 shadow-sm border border-blue-100">
-            <div className="text-[11px] text-slate-500 font-semibold">إجمالي المبيعات</div>
-            <div className="text-sm font-extrabold text-blue-700 mt-1">
-              {formatMoney(totalSales, settings.currency)}
+      <main className="max-w-3xl mx-auto p-3.5 space-y-3.5">
+        {/* 1. المبيعات */}
+        {section === 'sales' && (
+          <>
+            <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 text-center space-y-2">
+              <div className="font-black text-blue-950 text-sm">
+                المؤيد المريسي - تطبيق الحسابات التتبعية
+              </div>
+              <div className="text-xs text-blue-700">
+                جاهز للعمل • جميع البيانات تحفظ تلقائياً
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowInstallModal(true)}
+                className="inline-flex items-center gap-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold px-4 py-2 rounded-xl"
+              >
+                <span>📲</span>
+                <span>طريقة التثبيت</span>
+              </button>
             </div>
-          </div>
-          <div className="bg-white rounded-2xl p-3 shadow-sm border border-emerald-100">
-            <div className="text-[11px] text-slate-500 font-semibold">المستلم (قبض)</div>
-            <div className="text-sm font-extrabold text-emerald-600 mt-1">
-              {formatMoney(totalReceipts, settings.currency)}
-            </div>
-          </div>
-          <div className="bg-white rounded-2xl p-3 shadow-sm border border-rose-100">
-            <div className="text-[11px] text-slate-500 font-semibold">المنصرف (صرف)</div>
-            <div className="text-sm font-extrabold text-rose-600 mt-1">
-              {formatMoney(totalPayments, settings.currency)}
-            </div>
-          </div>
-          <div className="bg-white rounded-2xl p-3 shadow-sm border border-purple-100">
-            <div className="text-[11px] text-slate-500 font-semibold">
-              دخل الدلايل ({settings.commissionRate}%)
-            </div>
-            <div className="text-sm font-extrabold text-purple-700 mt-1">
-              {formatMoney(totalCommission, settings.currency)}
-            </div>
-          </div>
-        </section>
 
-        {/* 1. تبويب المبيعات */}
-        {activeTab === 'sales' && (
-          <section className="space-y-4">
             <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="font-extrabold text-base text-blue-900">
-                  إدخال مبيعات متتابع للرعوي
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-black text-sm text-slate-900">
+                  قائمة المبيعات اليومية (إدخال متتابع)
                 </h2>
                 <input
                   type="date"
                   value={dayKey}
                   onChange={(e) => setDayKey(e.target.value)}
-                  className="border border-slate-300 rounded-xl px-2.5 py-1.5 text-xs font-semibold"
+                  className="border border-slate-300 rounded-xl px-2.5 py-1 text-xs font-bold"
                 />
               </div>
+              <p className="text-[11px] text-slate-500">
+                أدخل قنوات الرعوي تباعاً، ثم اضغط &quot;حفظ الرعوي والانتقال للرعوي التالي&quot;.
+              </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    اسم الرعوي (يبقى ثابتاً)
-                  </label>
+                  <label className="block text-xs font-bold mb-1">اسم الرعوي (يبقى ثابتاً)</label>
                   <input
-                    type="text"
                     value={herderName}
                     onChange={(e) => setHerderName(e.target.value)}
-                    placeholder="مثال: رعوي صنعاء"
-                    className="w-full border-2 border-blue-200 focus:border-blue-600 rounded-xl px-3 py-2 text-sm outline-none"
+                    placeholder="اكتب اسم الرعوي"
+                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    اسم المجري / المشتري
-                  </label>
+                  <label className="block text-xs font-bold mb-1">اسم المجبري</label>
                   <input
-                    type="text"
                     value={buyerName}
                     onChange={(e) => setBuyerName(e.target.value)}
-                    placeholder="مثال: أبو محمد"
-                    className="w-full border border-slate-300 focus:border-blue-600 rounded-xl px-3 py-2 text-sm outline-none"
+                    placeholder="اكتب اسم المجبري"
+                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">العدد</label>
+                  <label className="block text-xs font-bold mb-1">العدد</label>
                   <input
                     type="number"
-                    min="1"
                     value={qty}
                     onChange={(e) => setQty(e.target.value)}
-                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
+                    className="w-full border border-slate-300 rounded-xl px-2.5 py-2 text-sm text-center"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">السعر</label>
+                  <label className="block text-xs font-bold mb-1">السعر</label>
                   <input
                     type="number"
-                    min="0"
                     value={price}
                     onChange={(e) => setPrice(e.target.value)}
-                    placeholder="0"
-                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
+                    className="w-full border border-slate-300 rounded-xl px-2.5 py-2 text-sm text-center"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">الجملة</label>
-                  <div className="w-full bg-blue-50 border border-blue-200 text-blue-900 font-extrabold rounded-xl px-3 py-2 text-sm">
-                    {formatMoney(lineTotal, settings.currency)}
+                  <label className="block text-xs font-bold mb-1">الجملة</label>
+                  <div className="w-full bg-slate-100 border border-slate-200 rounded-xl px-2.5 py-2 text-sm font-black text-center">
+                    {formatNum(lineTotal)}
                   </div>
                 </div>
               </div>
 
-              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => handleSaveSale(true)}
-                  className="flex-1 bg-blue-700 hover:bg-blue-800 text-white font-extrabold py-2.5 px-4 rounded-xl shadow-sm transition"
+                  onClick={() => handleSaveSale('invoice')}
+                  className="bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold py-2.5 px-4 rounded-xl"
                 >
-                  حفظ الرعوي ← الرعوي التالي
+                  + إضافة فاتورة للرعوي
                 </button>
                 <button
                   type="button"
-                  onClick={handleFinishHerderDay}
-                  className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 px-4 rounded-xl transition"
+                  onClick={() => handleSaveSale('next')}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold py-2.5 px-4 rounded-xl"
                 >
-                  إتمام مبيعات الرعوي لليوم
+                  ✓ حفظ الرعوي ← الرعوي التالي
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setSelectedFolderDay(dayKey)}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold py-2.5 rounded-xl"
+              >
+                إتمام مبيعات الرعوي لليوم وعرض المجلد
+              </button>
             </div>
 
-            {/* مجلدات مبيعات الأيام */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
-              <h3 className="font-extrabold text-sm text-slate-800">مجلدات مبيعات الأيام</h3>
+            <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="font-black text-sm">مجلدات مبيعات الأيام</h3>
+                <span className="text-xs text-slate-500">{dayFolders.length} يوم</span>
+              </div>
               {dayFolders.length === 0 ? (
-                <p className="text-xs text-slate-400">لا توجد مبيعات مسجلة بعد.</p>
+                <div className="border border-dashed border-slate-300 rounded-xl p-6 text-center text-xs text-slate-400">
+                  لا توجد مبيعات مسجلة بعد. ابدأ بإدخال فاتورة من الأعلى.
+                </div>
               ) : (
-                <div className="flex flex-wrap gap-2">
+                <div className="space-y-2">
                   {dayFolders.map(([d, info]) => (
                     <button
                       key={d}
                       type="button"
-                      onClick={() => setSelectedDayFolder(d)}
-                      className={`px-3 py-2 rounded-xl text-xs font-bold border text-right transition ${
-                        selectedDayFolder === d
-                          ? 'bg-indigo-600 text-white border-indigo-600'
-                          : 'bg-slate-50 text-slate-700 border-slate-200'
-                      }`}
+                      onClick={() => setSelectedFolderDay(selectedFolderDay === d ? null : d)}
+                      className="w-full text-right border border-slate-200 rounded-xl p-3 flex items-center justify-between text-xs hover:bg-slate-50"
                     >
-                      <div>📁 {d}</div>
-                      <div className="opacity-85">
-                        {info.count} عملية • {formatMoney(info.total, settings.currency)}
-                      </div>
+                      <span className="font-extrabold">
+                        📁 {d} ({info.count} عملية)
+                      </span>
+                      <span className="font-black text-emerald-700">
+                        {formatNum(info.total)} {settings.currency}
+                      </span>
                     </button>
                   ))}
+                  {selectedFolderDay && (
+                    <div className="bg-slate-50 rounded-xl p-3 divide-y divide-slate-200 text-xs">
+                      {sales
+                        .filter((s) => s.dayKey === selectedFolderDay)
+                        .map((s) => (
+                          <div key={s.id} className="py-1.5 flex justify-between">
+                            <span>
+                              {s.herderName} ← {s.buyerName} ({s.qty} × {s.price})
+                            </span>
+                            <span className="font-bold">{formatNum(s.total)}</span>
+                          </div>
+                        ))}
+                    </div>
+                  )}
                 </div>
               )}
-
-              <div className="divide-y divide-slate-100">
-                {sales
-                  .filter((s) => s.dayKey === selectedDayFolder)
-                  .map((s) => (
-                    <div
-                      key={s.id}
-                      className="py-2.5 flex items-center justify-between text-xs gap-2"
-                    >
-                      <div>
-                        <span className="font-extrabold text-blue-800">{s.herderName}</span>
-                        <span className="mx-1.5 text-slate-400">→</span>
-                        <span className="font-bold text-slate-800">{s.buyerName}</span>
-                        <span className="text-slate-500 mr-2">
-                          ({s.qty} × {s.price})
-                        </span>
-                      </div>
-                      <div className="font-extrabold text-emerald-700">
-                        {formatMoney(s.total, settings.currency)}
-                      </div>
-                    </div>
-                  ))}
-              </div>
             </div>
-          </section>
+          </>
         )}
 
-        {/* 2. تبويب الحسابات (المجري / العملاء / الديون) */}
-        {activeTab === 'accounts' && (
-          <section className="space-y-3">
-            <div className="bg-white rounded-2xl p-3 shadow-sm border border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex gap-1.5">
-                {[
-                  { key: 'buyer', label: 'حساب المجري' },
-                  { key: 'customer', label: 'العملاء' },
-                  { key: 'debt', label: 'الديون' },
-                ].map((g) => (
-                  <button
-                    key={g.key}
-                    type="button"
-                    onClick={() => {
-                      setAccountGroup(g.key as AccountGroup);
-                      setStatementAccountId(null);
-                    }}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition ${
-                      accountGroup === g.key
-                        ? 'bg-blue-700 text-white'
-                        : 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    {g.label}
-                  </button>
-                ))}
+        {/* 2 - 5 الحسابات (الرعوي / المجبري / العملاء / الديون) */}
+        {['herder', 'buyer', 'customers', 'debts'].includes(section) && (
+          <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xl">
+                  {SECTIONS.find((s) => s.key === section)?.icon}
+                </span>
+                <div>
+                  <h2 className="font-black text-base">{FOLDER_LABELS[activeFolder]}</h2>
+                  <p className="text-[11px] text-slate-500">
+                    اضغط على الحساب لفتح كشفه • اضغط مطولاً للنقل أو الحذف
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setShowAddAccount((v) => !v)}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold px-3 py-1.5 rounded-xl"
+                onClick={() => openAddAccountModal(activeFolder)}
+                className="bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold px-3.5 py-2 rounded-xl"
               >
                 + حساب جديد
               </button>
             </div>
 
-            {showAddAccount && (
-              <form
-                onSubmit={handleAddAccount}
-                className="bg-white rounded-2xl p-4 shadow-sm border border-emerald-200 space-y-2.5"
-              >
-                <div className="font-extrabold text-sm text-emerald-800">إضافة حساب جديد</div>
-                <input
-                  type="text"
-                  value={newAccName}
-                  onChange={(e) => setNewAccName(e.target.value)}
-                  placeholder="اسم الحساب"
-                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
+            {activeAccounts.length === 0 ? (
+              <div className="border border-dashed border-slate-300 rounded-xl p-6 text-center text-xs text-slate-400">
+                لا توجد حسابات في هذا القسم بعد. أضف حساباً أو سجل حركة.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {activeAccounts.map((acc) => {
+                  const b = (acc.id != null && balancesByAccount.get(acc.id)) || {
+                    له: 0,
+                    عليه: 0,
+                  };
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      onClick={() => setStatementAcc(acc)}
+                      onPointerDown={() => startLongPress(acc)}
+                      onPointerUp={cancelLongPress}
+                      onPointerLeave={cancelLongPress}
+                      className="w-full text-right border border-slate-200 rounded-xl p-3 flex items-center justify-between hover:bg-slate-50"
+                    >
+                      <div>
+                        <div className="font-extrabold text-sm">{acc.name}</div>
+                        {acc.phone && (
+                          <div className="text-[11px] text-slate-400">{acc.phone}</div>
+                        )}
+                      </div>
+                      <div className="text-xs font-bold text-slate-600">
+                        له: <span className="text-emerald-700">{formatNum(b.له)}</span> | عليه:{' '}
+                        <span className="text-rose-700">{formatNum(b.عليه)}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {statementAcc && (
+              <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 space-y-1.5 text-xs">
+                <div className="flex justify-between font-black text-indigo-900">
+                  <span>كشف حساب: {statementAcc.name}</span>
+                  <button type="button" onClick={() => setStatementAcc(null)}>
+                    إغلاق
+                  </button>
+                </div>
+                {vouchers.filter((v) => v.accountId === statementAcc.id).length === 0 ? (
+                  <div className="text-indigo-700/80">لا توجد سندات مسجلة على هذا الحساب.</div>
+                ) : (
+                  vouchers
+                    .filter((v) => v.accountId === statementAcc.id)
+                    .map((v) => (
+                      <div key={v.id} className="flex justify-between">
+                        <span>
+                          {v.kind === 'receipt' ? 'قبض' : 'صرف'} • {v.note || v.method}
+                        </span>
+                        <span className="font-bold">{formatNum(v.amount)}</span>
+                      </div>
+                    ))
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 6. المستلم والمنصرف */}
+        {section === 'vouchers' && (
+          <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-black text-base">المستلم والمنصرف (قبض / صرف)</h2>
+                <p className="text-[11px] text-slate-500">
+                  سندات يومية بالتاريخ والعنوان مع تصدير PDF وواتساب
+                </p>
+              </div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVoucherKind('receipt');
+                    setShowVoucherForm(true);
+                  }}
+                  className="bg-emerald-600 text-white text-xs font-extrabold px-3 py-2 rounded-xl"
+                >
+                  + قبض
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVoucherKind('payment');
+                    setShowVoucherForm(true);
+                  }}
+                  className="bg-rose-600 text-white text-xs font-extrabold px-3 py-2 rounded-xl"
+                >
+                  - صرف
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="bg-slate-800 text-white text-xs font-extrabold px-3 py-2 rounded-xl"
+                >
+                  PDF
+                </button>
+              </div>
+            </div>
+
+            {showVoucherForm && (
+              <form onSubmit={handleAddVoucher} className="bg-slate-50 rounded-xl p-3 space-y-2">
+                <select
+                  value={voucherAccountId}
+                  onChange={(e) => setVoucherAccountId(e.target.value)}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
                   required
-                />
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                >
+                  <option value="">اختر الحساب (الرعوي / المجبري / العملاء / الديون)</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({FOLDER_LABELS[a.folder]})
+                    </option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={voucherMethod}
+                    onChange={(e) => setVoucherMethod(e.target.value as 'cash' | 'transfer')}
+                    className="border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
+                  >
+                    <option value="cash">نقدي (الصندوق)</option>
+                    <option value="transfer">تحويل / شبكة</option>
+                  </select>
                   <input
-                    type="text"
-                    value={newAccPhone}
-                    onChange={(e) => setNewAccPhone(e.target.value)}
-                    placeholder="رقم الهاتف (اختياري)"
-                    className="border border-slate-300 rounded-xl px-3 py-2 text-sm"
-                  />
-                  <input
-                    type="text"
-                    value={newAccNote}
-                    onChange={(e) => setNewAccNote(e.target.value)}
-                    placeholder="ملاحظة (اختياري)"
-                    className="border border-slate-300 rounded-xl px-3 py-2 text-sm"
+                    type="number"
+                    value={voucherAmount}
+                    onChange={(e) => setVoucherAmount(e.target.value)}
+                    placeholder="المبلغ"
+                    className="border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
+                    required
                   />
                 </div>
+                <input
+                  value={voucherNote}
+                  onChange={(e) => setVoucherNote(e.target.value)}
+                  placeholder="البيان / ملاحظات"
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
+                />
                 <button
                   type="submit"
-                  className="bg-emerald-600 text-white font-bold text-sm px-4 py-2 rounded-xl"
+                  className={`w-full text-white text-xs font-extrabold py-2.5 rounded-xl ${
+                    voucherKind === 'receipt' ? 'bg-emerald-600' : 'bg-rose-600'
+                  }`}
                 >
-                  حفظ الحساب
+                  ترحيل {voucherKind === 'receipt' ? 'القبض' : 'الصرف'}
                 </button>
               </form>
             )}
 
-            <div className="space-y-2.5">
-              {filteredAccounts.length === 0 ? (
-                <div className="bg-white rounded-2xl p-6 text-center text-xs text-slate-400">
-                  لا توجد حسابات في هذا القسم بعد.
-                </div>
-              ) : (
-                filteredAccounts.map((acc) => {
-                  const bal = (acc.id != null && balancesByAccount.get(acc.id)) || {
-                    له: 0,
-                    عليه: 0,
-                    صافي: 0,
-                  };
-                  return (
-                    <div
-                      key={acc.id}
-                      className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 flex items-center justify-between gap-3"
-                    >
-                      <div>
-                        <div className="font-extrabold text-sm text-slate-900">{acc.name}</div>
-                        <div className="text-xs text-slate-500 mt-1 flex gap-3">
-                          <span className="text-emerald-700 font-bold">
-                            له: {formatMoney(bal.له, settings.currency)}
-                          </span>
-                          <span className="text-rose-700 font-bold">
-                            عليه: {formatMoney(bal.عليه, settings.currency)}
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setStatementAccountId(acc.id ?? null)}
-                        className="bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-extrabold px-3 py-2 rounded-xl"
-                      >
-                        كشف حساب
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            {selectedStatementAccount && (
-              <div className="bg-white rounded-2xl p-4 shadow-sm border border-indigo-200 space-y-2">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-extrabold text-sm text-indigo-900">
-                    كشف حساب: {selectedStatementAccount.name}
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => setStatementAccountId(null)}
-                    className="text-xs text-slate-500 font-bold"
-                  >
-                    إغلاق
-                  </button>
-                </div>
-                <div className="divide-y divide-slate-100 text-xs">
-                  {vouchers
-                    .filter((v) => v.accountId === selectedStatementAccount.id)
-                    .map((v) => (
-                      <div key={v.id} className="py-2 flex justify-between">
-                        <span>
-                          {v.kind === 'receipt' ? 'قبض' : 'صرف'} • {v.note || v.method}
-                        </span>
-                        <span
-                          className={
-                            v.kind === 'receipt'
-                              ? 'text-emerald-700 font-bold'
-                              : 'text-rose-700 font-bold'
-                          }
-                        >
-                          {formatMoney(v.amount, settings.currency)}
-                        </span>
-                      </div>
-                    ))}
-                </div>
+            {vouchers.length === 0 ? (
+              <div className="border border-dashed border-slate-300 rounded-xl p-6 text-center text-xs text-slate-400">
+                لا توجد سندات قبض أو صرف بعد. اضغط «+ قبض» أو «- صرف» للبدء.
               </div>
-            )}
-          </section>
-        )}
-
-        {/* 3. تبويب المستلم والمنصرف */}
-        {activeTab === 'vouchers' && (
-          <section className="space-y-4">
-            <form
-              onSubmit={handleAddVoucher}
-              className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3"
-            >
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setVoucherKind('receipt')}
-                  className={`py-2.5 rounded-xl text-sm font-extrabold transition ${
-                    voucherKind === 'receipt'
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-slate-100 text-slate-700'
-                  }`}
-                >
-                  سند قبض (مستلم)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVoucherKind('payment')}
-                  className={`py-2.5 rounded-xl text-sm font-extrabold transition ${
-                    voucherKind === 'payment'
-                      ? 'bg-rose-600 text-white'
-                      : 'bg-slate-100 text-slate-700'
-                  }`}
-                >
-                  سند صرف (منصرف)
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <select
-                  value={voucherAccountId}
-                  onChange={(e) => setVoucherAccountId(e.target.value)}
-                  className="border border-slate-300 rounded-xl px-3 py-2.5 text-sm bg-white"
-                  required
-                >
-                  <option value="">اختر الحساب</option>
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={voucherMethod}
-                  onChange={(e) => setVoucherMethod(e.target.value as 'cash' | 'transfer')}
-                  className="border border-slate-300 rounded-xl px-3 py-2.5 text-sm bg-white"
-                >
-                  <option value="cash">نقدي (الصندوق)</option>
-                  <option value="transfer">تحويل / شبكة</option>
-                </select>
-              </div>
-
-              <input
-                type="number"
-                min="1"
-                value={voucherAmount}
-                onChange={(e) => setVoucherAmount(e.target.value)}
-                placeholder="المبلغ"
-                className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm"
-                required
-              />
-
-              <input
-                type="text"
-                value={voucherNote}
-                onChange={(e) => setVoucherNote(e.target.value)}
-                placeholder="البيان / ملاحظات"
-                className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm"
-              />
-
-              <button
-                type="submit"
-                className={`w-full py-3 rounded-xl text-white font-extrabold text-sm ${
-                  voucherKind === 'receipt' ? 'bg-emerald-600' : 'bg-rose-600'
-                }`}
-              >
-                ترحيل السند
-              </button>
-            </form>
-
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 divide-y divide-slate-100">
-              {vouchers.length === 0 ? (
-                <p className="text-xs text-slate-400">لا توجد سندات مرحلة بعد.</p>
-              ) : (
-                vouchers.map((v) => (
-                  <div key={v.id} className="py-2.5 flex items-center justify-between text-xs">
-                    <div>
-                      <span
-                        className={`font-extrabold px-2 py-0.5 rounded-md ml-2 ${
-                          v.kind === 'receipt'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-rose-100 text-rose-800'
-                        }`}
+            ) : (
+              <div className="divide-y divide-slate-100 text-xs">
+                {vouchers.map((v) => (
+                  <div key={v.id} className="py-2.5 flex justify-between">
+                    <span>
+                      <strong
+                        className={
+                          v.kind === 'receipt' ? 'text-emerald-700' : 'text-rose-700'
+                        }
                       >
                         {v.kind === 'receipt' ? 'قبض' : 'صرف'}
-                      </span>
-                      <span className="font-bold text-slate-800">{v.accountName}</span>
-                      {v.note && <span className="text-slate-500 mr-2">• {v.note}</span>}
-                    </div>
-                    <div className="font-extrabold text-slate-900">
-                      {formatMoney(v.amount, settings.currency)}
-                    </div>
+                      </strong>{' '}
+                      • {v.accountName}
+                      {v.note ? ` (${v.note})` : ''}
+                    </span>
+                    <span className="font-black">
+                      {formatNum(v.amount)} {settings.currency}
+                    </span>
                   </div>
-                ))
-              )}
-            </div>
-          </section>
+                ))}
+              </div>
+            )}
+          </div>
         )}
 
-        {/* 4. تبويب دخل الدلايل */}
-        {activeTab === 'commission' && (
-          <section className="bg-white rounded-2xl p-4 shadow-sm border border-purple-200 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-extrabold text-base text-purple-900">
-                دخل الدلايل ({settings.commissionRate}%)
-              </h2>
-              <span className="text-sm font-extrabold text-purple-700">
-                {formatMoney(totalCommission, settings.currency)}
-              </span>
+        {/* 7. دخل الدلايل (5%) */}
+        {section === 'commission' && (
+          <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
+            <h2 className="font-black text-base">
+              دخل الدلايل ({settings.commissionRate}% من مبيعات الرعوي)
+            </h2>
+            <p className="text-xs text-slate-500">
+              مثال: لكل 100,000 ريال مبيعات رعوي، دلالة الزبون 5,000 ريال.
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                <div className="text-xs text-slate-500">جملة المبيعات</div>
+                <div className="text-base font-black mt-1">{formatNum(totalSales)}</div>
+              </div>
+              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                <div className="text-xs text-emerald-700">
+                  إجمالي الدلالة ({settings.commissionRate}%)
+                </div>
+                <div className="text-base font-black text-emerald-800 mt-1">
+                  {formatNum(totalCommission)}
+                </div>
+              </div>
             </div>
-
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-right border-collapse">
                 <thead>
-                  <tr className="bg-purple-50 text-purple-900">
-                    <th className="p-2.5 rounded-r-xl">التاريخ</th>
-                    <th className="p-2.5">العمليات</th>
-                    <th className="p-2.5">جملة المبيع</th>
-                    <th className="p-2.5 rounded-l-xl">الدلالة</th>
+                  <tr className="bg-slate-100 text-slate-700">
+                    <th className="p-2">التاريخ</th>
+                    <th className="p-2">عدد القنوات</th>
+                    <th className="p-2">جملة المبيع</th>
+                    <th className="p-2">الدلالة ({settings.commissionRate}%)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {dayFolders.map(([d, info]) => {
-                    const comm = (info.total * settings.commissionRate) / 100;
-                    return (
-                      <tr key={d}>
-                        <td className="p-2.5 font-bold">{d}</td>
-                        <td className="p-2.5">{info.count}</td>
-                        <td className="p-2.5">{formatMoney(info.total, settings.currency)}</td>
-                        <td className="p-2.5 font-extrabold text-purple-700">
-                          {formatMoney(comm, settings.currency)}
+                <tbody>
+                  {dayFolders.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="p-5 text-center text-slate-400">
+                        لا توجد مبيعات لاحتساب الدلالة بعد.
+                      </td>
+                    </tr>
+                  ) : (
+                    dayFolders.map(([d, info]) => (
+                      <tr key={d} className="border-t border-slate-100">
+                        <td className="p-2 font-bold">{d}</td>
+                        <td className="p-2">{info.channels}</td>
+                        <td className="p-2">{formatNum(info.total)}</td>
+                        <td className="p-2 font-bold text-emerald-700">
+                          {formatNum((info.total * settings.commissionRate) / 100)}
                         </td>
                       </tr>
-                    );
-                  })}
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
-          </section>
+          </div>
         )}
 
-        {/* 5. تبويب الإعدادات والنسخ الاحتياطي */}
-        {activeTab === 'settings' && (
-          <section className="space-y-4">
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
-              <h2 className="font-extrabold text-base text-slate-900">إعدادات النظام</h2>
-              <div className="grid grid-cols-2 gap-3">
+        {/* 8. الإعدادات */}
+        {section === 'settings' && (
+          <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
+            <div>
+              <h2 className="font-black text-base">إعدادات التطبيق والبيانات</h2>
+              <p className="text-xs text-slate-500">
+                جميع بياناتك محفوظة تلقائياً في ذاكرة الجهاز ولا يتم مسحها بتحديث التطبيق.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (deferredPrompt?.prompt) deferredPrompt.prompt();
+                else setShowInstallModal(true);
+              }}
+              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl text-sm"
+            >
+              📲 تثبيت تطبيق المؤيد المريسي على الهاتف
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                loadAll();
+                notify('تم تحديث التطبيق مع الحفاظ الكامل على البيانات');
+              }}
+              className="w-full bg-cyan-600 hover:bg-cyan-700 text-white font-black py-3 rounded-xl text-sm"
+            >
+              ♻️ تحديث التطبيق تلقائياً (مع الحفاظ الكامل على البيانات)
+            </button>
+
+            <form
+              onSubmit={handleSaveSettings}
+              className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5"
+            >
+              <div className="font-black text-sm">إعدادات الدلالة والعملة</div>
+              <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    نسبة الدلالة (%)
-                  </label>
+                  <label className="block text-[11px] font-bold mb-1">نسبة الدلالة (%)</label>
                   <input
                     type="number"
                     step="0.5"
-                    defaultValue={settings.commissionRate}
-                    id="comm-rate-input"
-                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
+                    value={rateInput}
+                    onChange={(e) => setRateInput(e.target.value)}
+                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">العملة</label>
+                  <label className="block text-[11px] font-bold mb-1">العملة</label>
                   <input
-                    type="text"
-                    defaultValue={settings.currency}
-                    id="currency-input"
-                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
+                    value={currencyInput}
+                    onChange={(e) => setCurrencyInput(e.target.value)}
+                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
                   />
                 </div>
               </div>
               <button
-                type="button"
-                onClick={() => {
-                  const r = Number(
-                    (document.getElementById('comm-rate-input') as HTMLInputElement)?.value
-                  );
-                  const c =
-                    (document.getElementById('currency-input') as HTMLInputElement)?.value ||
-                    'ر.ي';
-                  handleSaveSettings(r, c);
-                }}
-                className="bg-blue-700 text-white text-sm font-extrabold px-4 py-2 rounded-xl"
+                type="submit"
+                className="bg-blue-700 text-white text-xs font-extrabold px-4 py-2 rounded-xl"
               >
                 حفظ الإعدادات
               </button>
-            </div>
+            </form>
 
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 space-y-3">
-              <h2 className="font-extrabold text-base text-slate-900">
-                النسخ الاحتياطي النصي (JSON)
-              </h2>
-              <div className="flex gap-2">
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
+              <div className="font-black text-sm">نسخ احتياطي واستعادة البيانات</div>
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={handleExportBackup}
-                  className="bg-indigo-600 text-white text-xs font-extrabold px-4 py-2.5 rounded-xl"
+                  className="bg-blue-700 text-white text-xs font-extrabold px-3.5 py-2 rounded-xl"
                 >
-                  إنشاء ونسخ نسخة احتياطية
+                  📋 إنشاء ونسخ نسخة احتياطية
                 </button>
                 <button
                   type="button"
                   onClick={handleImportBackup}
-                  className="bg-slate-800 text-white text-xs font-extrabold px-4 py-2.5 rounded-xl"
+                  className="bg-amber-600 text-white text-xs font-extrabold px-3.5 py-2 rounded-xl"
                 >
-                  استعادة من النص
+                  📥 استعادة البيانات من النص
                 </button>
               </div>
               <textarea
-                rows={6}
+                rows={4}
                 value={backupText}
                 onChange={(e) => setBackupText(e.target.value)}
                 placeholder="سيظهر هنا نص النسخة الاحتياطية، أو الصق نسخة سابقة لاستعادتها..."
-                className="w-full border border-slate-300 rounded-xl p-3 text-xs font-mono"
+                className="w-full border border-slate-300 rounded-xl p-2.5 text-xs bg-white"
               />
             </div>
-          </section>
+          </div>
         )}
       </main>
 
-      {/* زر عائم للإضافة السريعة */}
+      {/* نافذة إضافة حساب جديد */}
+      {showAccountModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCreateAccount}
+            className="bg-white rounded-2xl w-full max-w-md p-5 space-y-3 shadow-2xl"
+          >
+            <h3 className="font-black text-base text-slate-900">إضافة حساب جديد</h3>
+            <div>
+              <label className="block text-xs font-bold mb-1">اسم الحساب</label>
+              <input
+                value={newAccName}
+                onChange={(e) => setNewAccName(e.target.value)}
+                placeholder="مثال: أبو محمد المجبري"
+                className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold mb-1">المجلد</label>
+              <select
+                value={newAccFolder}
+                onChange={(e) => setNewAccFolder(e.target.value as AccountFolder)}
+                className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white"
+              >
+                <option value="herder">حساب الرعوي</option>
+                <option value="buyer">حساب المجبري</option>
+                <option value="customers">حساب العملاء</option>
+                <option value="debts">حساب الديون</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                value={newAccPhone}
+                onChange={(e) => setNewAccPhone(e.target.value)}
+                placeholder="الهاتف (اختياري)"
+                className="border border-slate-300 rounded-xl px-3 py-2 text-sm"
+              />
+              <input
+                value={newAccNote}
+                onChange={(e) => setNewAccNote(e.target.value)}
+                placeholder="ملاحظة (اختياري)"
+                className="border border-slate-300 rounded-xl px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="submit"
+                className="flex-1 bg-blue-700 text-white text-xs font-extrabold py-2.5 rounded-xl"
+              >
+                حفظ الحساب
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAccountModal(false)}
+                className="bg-slate-200 text-slate-800 text-xs font-extrabold px-4 py-2.5 rounded-xl"
+              >
+                إلغاء
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* نافذة نقل / حذف الحساب عند الضغط المطول */}
+      {actionAcc && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-sm p-5 space-y-3 shadow-2xl">
+            <h3 className="font-black text-sm">إدارة الحساب: {actionAcc.name}</h3>
+            <div className="space-y-1.5">
+              {(['herder', 'buyer', 'customers', 'debts'] as AccountFolder[]).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => handleMoveAccount(actionAcc, f)}
+                  className="w-full text-right bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-xl text-xs font-bold"
+                >
+                  نقل إلى: {FOLDER_LABELS[f]}
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => handleDeleteAccount(actionAcc)}
+                className="flex-1 bg-rose-600 text-white text-xs font-extrabold py-2 rounded-xl"
+              >
+                حذف الحساب
+              </button>
+              <button
+                type="button"
+                onClick={() => setActionAcc(null)}
+                className="bg-slate-200 text-slate-800 text-xs font-extrabold px-4 py-2 rounded-xl"
+              >
+                إغلاق
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* نافذة طريقة التثبيت */}
+      {showInstallModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-md p-5 space-y-3 shadow-2xl">
+            <h3 className="font-black text-base text-slate-900">تثبيت تطبيق المؤيد المريسي</h3>
+            <ol className="list-decimal pr-5 space-y-1.5 text-xs text-slate-700">
+              <li>من قائمة المتصفح أو ملف APK المثبّت تأكد من السماح بالعمل دون إنترنت.</li>
+              <li>لإضافة اختصار للشاشة الرئيسية في المتصفح، اختر «إضافة إلى الشاشة الرئيسية».</li>
+            </ol>
+            <button
+              type="button"
+              onClick={() => setShowInstallModal(false)}
+              className="w-full bg-blue-700 text-white text-xs font-extrabold py-2.5 rounded-xl"
+            >
+              متابعة استخدام التطبيق
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* زر عائم أبيض بإطار وزائد زرقاء */}
       <button
         type="button"
-        onClick={() => setActiveTab('sales')}
-        aria-label="إضافة سريعة"
-        className="fixed bottom-20 left-5 z-40 w-13 h-13 rounded-full bg-blue-700 hover:bg-blue-800 text-white text-2xl font-bold shadow-xl flex items-center justify-center"
+        onClick={() => {
+          if (['herder', 'buyer', 'customers', 'debts'].includes(section)) {
+            openAddAccountModal(activeFolder);
+          } else {
+            setSection('sales');
+          }
+        }}
+        aria-label="إضافة"
+        className="fixed bottom-16 left-4 z-40 w-12 h-12 rounded-full bg-white border-2 border-blue-700 text-blue-700 text-2xl font-black shadow-xl flex items-center justify-center"
       >
         +
       </button>
 
-      {/* شريط التنقل السفلي */}
-      <nav className="fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 shadow-lg">
-        <div className="max-w-3xl mx-auto grid grid-cols-5 text-[11px] font-extrabold">
-          {[
-            { key: 'sales', label: 'المبيعات', icon: '🧾' },
-            { key: 'accounts', label: 'الحسابات', icon: '👥' },
-            { key: 'vouchers', label: 'قبض/صرف', icon: '💸' },
-            { key: 'commission', label: 'الدلايل', icon: '📊' },
-            { key: 'settings', label: 'الإعدادات', icon: '⚙️' },
-          ].map((t) => {
-            const active = activeTab === t.key;
-            return (
-              <button
-                key={t.key}
-                type="button"
-                onClick={() => setActiveTab(t.key as TabKey)}
-                className={`py-2.5 flex flex-col items-center justify-center gap-0.5 border-t-2 transition ${
-                  active
-                    ? 'border-blue-700 text-blue-700 bg-blue-50/60'
-                    : 'border-transparent text-slate-500'
-                }`}
-              >
-                <span className="text-sm">{t.icon}</span>
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* شريط الملخص الداكن السفلي */}
+      <footer className="fixed bottom-0 inset-x-0 z-30 bg-slate-900 text-white px-4 py-3 text-xs font-extrabold shadow-lg">
+        <div className="max-w-3xl mx-auto pr-12 truncate">{bottomSummaryText}</div>
+      </footer>
     </div>
   );
 }
